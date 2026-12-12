@@ -147,7 +147,12 @@ struct Safety:View {
     @ObservedObject var book:Notebook
     @State private var dir:URL?
     @State private var store:Vault?
-    @State private var create = false
+    private enum Step { case welcome, creation, opening }
+    @State private var step:Step = .welcome
+    @State private var started = false
+    private var create:Bool { step == .creation }
+    private var valid:Bool { length == 64 && normalized(pass).allSatisfy { $0.isASCII && $0.isHexDigit } }
+    private var match:Bool { valid && normalized(pass) == normalized(confirm) }
     @State private var pass = ""
     @State private var confirm = ""
     @State private var choose = false
@@ -203,25 +208,93 @@ struct Safety:View {
             }
         },new ? "Coffre créé · deux copies" : "Index authentifié · dossier ouvert")
     }
+    private func resetEntry(_ mode:Step) {
+        pass = ""
+        confirm = ""
+        dir = nil
+        step = mode
+    }
+    private func selectFolder(_ url:URL, remembered:Bool = false) {
+        do {
+            let mode = try access(url) { () throws -> Step in
+                let names = try fs.contentsOfDirectory(atPath:url.path)
+                if names.contains("vault.ghst") && names.contains("index.ghst") {
+                    return .opening
+                }
+                if names.allSatisfy({ $0 == ".DS_Store" }) { return .creation }
+                throw VaultFault.missing
+            }
+            if remembered && mode != .opening { return }
+            if !remembered && mode != step {
+                if mode == .opening {
+                    message = "Ce dossier contient déjà un coffre. Utilise Ouvrir ou restaurer pour le retrouver, ou choisis un dossier vide."
+                } else {
+                    message = "Ce dossier est vide. Pour utiliser ta clé pour la première fois, choisis Créer mon coffre."
+                }
+                return
+            }
+            pass = ""; confirm = ""
+            step = mode
+            dir = url
+        } catch {
+            if !remembered {
+                message = create ? "Choisis un dossier vide dans Sur mon iPhone, hors des dossiers d’apps. Aucun fichier n’a été remplacé." : "Sélectionne le dossier de sauvegarde complet dans Sur mon iPhone."
+            }
+        }
+    }
     private var entry:some View {
         VStack(alignment:.leading,spacing:20) {
-            Image(systemName:"lock.shield.fill").font(.system(size:42)).foregroundStyle(accent)
-            Text(create ? "Nouveau coffre" : "Ouvrir le coffre").font(.largeTitle.bold())
-            Picker("",selection:$create) { Text("Ouvrir / restaurer").tag(false);Text("Créer").tag(true) }.pickerStyle(.segmented)
-                .onChange(of:create){ _,_ in dir = nil; pass = ""; confirm = "" }
-            Text(create ? "Crée un dossier vide à la racine de Sur mon iPhone, en dehors de toute application. Utilise une clé aléatoire générée hors ligne." : "Sélectionne le dossier complet contenant vault.ghst et index.ghst. Après réinstallation, conserve la même clé.")
-                .font(.subheadline).foregroundStyle(.secondary)
-            Button { choose = true } label:{
-                Label(dir?.lastPathComponent ?? "Choisir dans Fichiers",systemImage:"folder").frame(maxWidth:.infinity,alignment:.leading).padding()
-            }.background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
-            SecureField("Clé de récupération",text:$pass).padding().background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
-            Text("\(length) / 64 · caractères hexadécimaux").font(.caption.monospaced()).foregroundStyle(.secondary)
-            if create {
-                SecureField("Confirmer la clé",text:$confirm).padding().background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
-                Text("Sans cette clé, aucune récupération. Ne la range jamais avec le dossier.").foregroundStyle(.orange).font(.footnote)
+            Label("Face ID validé",systemImage:"checkmark.shield.fill")
+                .font(.subheadline.bold()).foregroundStyle(accent)
+            if step == .welcome {
+                Text("Ton coffre privé").font(.largeTitle.bold())
+                Text("Tu as généré ta clé sur ton ordinateur et tu n’as encore rien enregistré ? Crée ton coffre avec cette clé.")
+                    .foregroundStyle(.secondary)
+                Button { resetEntry(.creation) } label:{
+                    Label("Créer mon coffre",systemImage:"plus.circle.fill").font(.headline)
+                        .frame(maxWidth:.infinity).padding(.vertical,12)
+                }.buttonStyle(.borderedProminent).foregroundStyle(.black)
+                Text("Tu as déjà un dossier de sauvegarde ?").font(.subheadline).foregroundStyle(.secondary)
+                Button { resetEntry(.opening) } label:{
+                    Label("Ouvrir ou restaurer",systemImage:"folder").font(.headline)
+                        .frame(maxWidth:.infinity).padding(.vertical,12)
+                }.buttonStyle(.bordered)
+            } else {
+                Button { resetEntry(.welcome) } label:{ Label("Retour",systemImage:"chevron.left") }
+                Text(create ? "Créer mon coffre" : "Ouvrir mon coffre").font(.largeTitle.bold())
+                Text(create ? "1. Choisis un dossier vide" : "Dossier de sauvegarde").font(.headline)
+                Text(create ? "Dans Fichiers, ouvre Sur mon iPhone puis crée un nouveau dossier avec le menu •••. Sélectionne ce dossier vide." : "Choisis le dossier contenant vault.ghst et index.ghst.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Button { choose = true } label:{
+                    HStack {
+                        Label(dir?.lastPathComponent ?? "Choisir dans Fichiers",systemImage:dir == nil ? "folder.badge.plus" : "folder.fill")
+                        Spacer()
+                        Image(systemName:dir == nil ? "chevron.right" : "checkmark.circle.fill")
+                    }.padding()
+                }.background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
+                if dir != nil {
+                    Text(create ? "2. Entre ta clé générée hors ligne" : "Entre ta clé de récupération").font(.headline)
+                    SecureField("Clé de 64 caractères",text:$pass).keyboardType(.asciiCapable)
+                        .padding().background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
+                    Text("\(length) / 64 · chiffres 0 à 9 et lettres A à F").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    if length >= 64 && !valid { Text("Format de clé invalide.").foregroundStyle(.orange) }
+                    if create {
+                        SecureField("Confirme la même clé",text:$confirm).keyboardType(.asciiCapable)
+                            .padding().background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
+                        Text("\(normalized(confirm).count) / 64").font(.caption.monospaced()).foregroundStyle(.secondary)
+                        if valid && !confirm.isEmpty {
+                            if match { Label("Les deux clés correspondent",systemImage:"checkmark.circle").foregroundStyle(accent) }
+                            else if normalized(confirm).count >= 64 { Text("Les deux saisies sont différentes.").foregroundStyle(.orange) }
+                        }
+                        Text("Garde ta clé hors du dossier. Sans elle, tu ne pourras pas récupérer le contenu.").foregroundStyle(.orange).font(.footnote)
+                    }
+                    Button(action:unlock){ Text(create ? "Créer et chiffrer" : "Déchiffrer").bold().frame(maxWidth:.infinity).padding(9) }
+                        .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!valid || (create && !match))
+                }
+                if !create {
+                    Button("Première utilisation ? Créer mon coffre"){ resetEntry(.creation) }
+                }
             }
-            Button(action:unlock){ Text(create ? "Créer et chiffrer" : "Déchiffrer").bold().frame(maxWidth:.infinity).padding(9) }
-                .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(dir == nil || length != 64)
             Text("ML-KEM-768   /   AES-256-GCM").font(.caption.monospaced()).foregroundStyle(.secondary)
         }.textInputAutocapitalization(.never).autocorrectionDisabled().padding(22)
     }
@@ -283,14 +356,16 @@ struct Safety:View {
             }
         }.preferredColorScheme(.dark).tint(accent)
         .onAppear {
+            guard !started else { return }
+            started = true
             if let d = UserDefaults.standard.data(forKey:"folder") {
                 var stale = false
-                if let u = try? URL(resolvingBookmarkData:d,options:[],relativeTo:nil,bookmarkDataIsStale:&stale), !stale { dir = u }
+                if let u = try? URL(resolvingBookmarkData:d,options:[],relativeTo:nil,bookmarkDataIsStale:&stale), !stale { selectFolder(u,remembered:true) }
             }
         }
         .onDisappear { activity?.cancel(); pass = "";confirm = ""; store = nil; note = "" }
         .fileImporter(isPresented:$choose,allowedContentTypes:[.folder]) { result in
-            if case .success(let u) = result { dir = u }
+            if case .success(let u) = result { selectFolder(u) }
         }
         .fileImporter(isPresented:$importing,allowedContentTypes:[.movie,.image,.plainText]) { result in
             guard case .success(let u) = result,let v = store else {return}

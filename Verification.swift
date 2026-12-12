@@ -26,6 +26,8 @@ import Foundation
             try v.add(raw,title:"film test",kind:"film",ext:"mov")
             try v.add(raw,title:"texte test",kind:"note",ext:"txt",inline:notes)
             try v.audit()
+            try mustFail { _ = try Vault.create(at:ext,home:home,code:freshCode()) }
+            try v.audit()
         }
         try f.removeItem(at:home)
         try f.removeItem(at:raw)

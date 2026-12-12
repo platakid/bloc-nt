@@ -188,8 +188,8 @@ struct Vault {
         }
         try store(env,head)
         try store(snap,old)
-        if let source = Bundle.main.url(forResource:"GHST-Source-1",withExtension:"zip") {
-            let file = dir.appendingPathComponent("GHST-Source-1.zip")
+        if let source = Bundle.main.url(forResource:"GHST-Source-1-1",withExtension:"zip") {
+            let file = dir.appendingPathComponent("GHST-Source-1-1.zip")
             if !fm.fileExists(atPath:file.path) { try fm.copyItem(at:source,to:file) }
         }
         return v

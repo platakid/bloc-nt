@@ -1,6 +1,6 @@
 workflows:
   pages-ios:
-    name: Bloc 1.0 - iPhone
+    name: Bloc 1.1 - iPhone
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
@@ -24,13 +24,13 @@ workflows:
       - name: Include reproducible source files and package unsigned IPA
         script: |
           set -euo pipefail
-          zip -q GHST-Source-1.zip Store.swift Pages.swift Safety.swift Verification.swift Icon.swift Info.plist codemagic.yaml GUIDE.md
-          cp GHST-Source-1.zip Payload/Bloc.app/
+          zip -q GHST-Source-1-1.zip Store.swift Pages.swift Safety.swift Verification.swift Icon.swift Info.plist codemagic.yaml GUIDE.md
+          cp GHST-Source-1-1.zip Payload/Bloc.app/
           xcrun lipo -verify_arch arm64 Payload/Bloc.app/Bloc
-          zip -qr Bloc-1.0-unsigned.ipa Payload
-          unzip -t Bloc-1.0-unsigned.ipa
-          shasum -a 256 Bloc-1.0-unsigned.ipa > SHA256.txt
+          zip -qr Bloc-1.1-unsigned.ipa Payload
+          unzip -t Bloc-1.1-unsigned.ipa
+          shasum -a 256 Bloc-1.1-unsigned.ipa > SHA256.txt
     artifacts:
-      - Bloc-1.0-unsigned.ipa
+      - Bloc-1.1-unsigned.ipa
       - verification.txt
       - SHA256.txt
