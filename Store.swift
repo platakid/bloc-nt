@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 enum VaultFault: String, LocalizedError {
-    case folder = "Choisis un dossier local vide et indépendant dans Sur mon iPhone."
+    case folder = "Choisis un dossier local accessible dans Sur mon iPhone."
     case denied = "Dossier inaccessible. Dans Fichiers, sélectionne de nouveau le dossier du coffre."
     case damaged = "Clé incorrecte ou données altérées. Aucune réinitialisation effectuée."
     case missing = "Sauvegarde incomplète. Vérifie le dossier choisi et conserve les deux copies."
@@ -118,8 +118,34 @@ private func process(_ item: Item, master:SymmetricKey, input:URL, output:URL?, 
     return Data(digest.finalize())
 }
 
+final class FolderGrant: @unchecked Sendable {
+    private let url: URL
+    private let granted: Bool
+    init(_ u: URL) { url = u; granted = u.startAccessingSecurityScopedResource() }
+    deinit { if granted { url.stopAccessingSecurityScopedResource() } }
+}
 struct Vault {
-    let external: URL
+    var grant: FolderGrant? = nil
+    static func destination(in parent: URL, child: String, creating: Bool) throws -> URL {
+        let target: URL
+        if child.isEmpty {
+            try checked(!creating,.folder)
+            target = parent
+        } else {
+            try checked(!child.contains("/") && child != "." && child != "..",.folder)
+            target = parent.appendingPathComponent(child,isDirectory:true)
+            if creating {
+                try checked(!fm.fileExists(atPath:target.path),.collision)
+                try fm.createDirectory(at:target,withIntermediateDirectories:false)
+            }
+            try checked(target.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path == parent.resolvingSymlinksInPath().standardizedFileURL.path,.folder)
+        }
+        if !creating {
+            try checked(fm.fileExists(atPath:target.appendingPathComponent(header).path) && fm.fileExists(atPath:target.appendingPathComponent(indexName).path),.missing)
+        }
+        return target
+    }
+    private(set) var external: URL
     let local: URL
     let id: UUID
     private let master: SymmetricKey
@@ -188,11 +214,40 @@ struct Vault {
         }
         try store(env,head)
         try store(snap,old)
-        if let source = Bundle.main.url(forResource:"GHST-Source-1-1",withExtension:"zip") {
-            let file = dir.appendingPathComponent("GHST-Source-1-1.zip")
+        if let source = Bundle.main.url(forResource:"GHST-Source-1-3",withExtension:"zip") {
+            let file = dir.appendingPathComponent("GHST-Source-1-3.zip")
             if !fm.fileExists(atPath:file.path) { try fm.copyItem(at:source,to:file) }
         }
         return v
+    }
+    // Copy an existing 1.2 vault without exporting cleartext. Commit the index last.
+    func attachBackup(in parent:URL,child:String,permission:FolderGrant?) throws -> Vault {
+        try current()
+        let target = try Self.destination(in:parent,child:child,creating:true)
+        try store(envelope,target.appendingPathComponent(header))
+        for item in catalog.items {
+            try Task.checkCancellation()
+            let output = target.appendingPathComponent(item.file)
+            try fm.copyItem(at:local.appendingPathComponent(item.file),to:output)
+            _ = try process(item,master:master,input:output,output:nil,encrypt:false)
+        }
+        if let source = Bundle.main.url(forResource:"GHST-Source-1-3",withExtension:"zip") {
+            try fm.copyItem(at:source,to:target.appendingPathComponent("GHST-Source-1-3.zip"))
+        }
+        try current()
+        try store(snapshot,target.appendingPathComponent(indexName))
+        var result = self
+        result.external = target
+        result.grant = permission
+        try result.audit()
+        return result
+    }
+    private func requireIndependentDestination() throws {
+        #if os(iOS)
+        let output = external.resolvingSymlinksInPath().standardizedFileURL.path
+        let container = URL(fileURLWithPath:NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL.path
+        try checked(!output.hasPrefix(container + "/") && output != container,.folder)
+        #endif
     }
     private func current() throws {
         for folder in [local,external] {
@@ -208,8 +263,10 @@ struct Vault {
         try store(d,local.appendingPathComponent(indexName))
         snapshot = d
         catalog = next
+        try current()
     }
     mutating func add(_ src:URL,title:String,kind:String,ext:String, inline:Data? = nil) throws {
+        try requireIndependentDestination()
         try current()
         let length:Int64
         if let inline { length = Int64(inline.count) } else { length = (try fm.attributesOfItem(atPath:src.path)[.size] as? NSNumber)?.int64Value ?? 0 }
@@ -221,9 +278,10 @@ struct Vault {
         defer { try? fm.removeItem(at:tmp) }
         let hash = try process(item,master:master,input:src,output:a,encrypt:true,inline:inline)
         try fm.copyItem(at:a,to:tmp)
-        let check = try process(item,master:master,input:tmp,output:nil,encrypt:false)
-        try checked(hash == check)
         try fm.moveItem(at:tmp,to:b)
+        let check = try process(item,master:master,input:b,output:nil,encrypt:false)
+        try checked(hash == check)
+        try Task.checkCancellation()
         var next = catalog
         next.items.insert(item,at:0)
         next.generation += 1
@@ -245,6 +303,7 @@ struct Vault {
         }
     }
     mutating func remove(_ item:Item) throws {
+        try requireIndependentDestination()
         var next = catalog
         next.items.removeAll { $0.id == item.id }
         next.generation += 1

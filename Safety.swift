@@ -122,13 +122,41 @@ struct MediaView:View {
         }.preferredColorScheme(.dark).tint(accent)
     }
 }
+private struct FolderPicker: UIViewControllerRepresentable {
+    let result: (URL?) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(result) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private var callback: ((URL?) -> Void)?
+        init(_ result: @escaping (URL?) -> Void) { callback = result }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            callback?(urls.first)
+            callback = nil
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            callback?(nil)
+            callback = nil
+        }
+    }
+}
+private func isInDocuments(_ u: URL) -> Bool {
+    let root = URL.documentsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+    let path = u.resolvingSymlinksInPath().standardizedFileURL.path
+    return path == root || path.hasPrefix(root + "/")
+}
 private func access<T>(_ dir:URL,_ body:() throws -> T) throws -> T {
     let scoped = dir.startAccessingSecurityScopedResource()
     defer { if scoped { dir.stopAccessingSecurityScopedResource() } }
     let values = try dir.resourceValues(forKeys:[.isDirectoryKey,.isUbiquitousItemKey])
     try checked(dir.isFileURL && values.isDirectory == true && values.isUbiquitousItem != true,.folder)
     let path = dir.resolvingSymlinksInPath().path
-    try checked(!path.hasPrefix(URL(fileURLWithPath:NSHomeDirectory()).resolvingSymlinksInPath().path + "/"),.folder)
+    try checked(isInDocuments(dir) || !path.hasPrefix(URL(fileURLWithPath:NSHomeDirectory()).resolvingSymlinksInPath().path + "/"),.folder)
     return try body()
 }
 private func imported(_ input:URL, into original:Vault) throws -> Vault {
@@ -156,6 +184,12 @@ struct Safety:View {
     @State private var pass = ""
     @State private var confirm = ""
     @State private var choose = false
+    @State private var grant: FolderGrant?
+    @State private var folderNotice = ""
+    @State private var localMode = false
+    @State private var child = ""
+    @State private var receivedFolder = false
+    @State private var localFolders:[String] = []
     @State private var importing = false
     @State private var busy = false
     @State private var activity:Task<Void,Never>?
@@ -181,11 +215,13 @@ struct Safety:View {
                 let v = try await withTaskCancellationHandler(operation:{ try await job.value },onCancel:{job.cancel()})
                 guard !Task.isCancelled && book.entered else { return }
                 store = v
-                status = ok
+                localMode = isInDocuments(v.external)
+                grant = v.grant
+                status = localMode ? "Lecture seule · sauvegarde à configurer" : ok
                 note = ""
             } catch {
                 guard !Task.isCancelled else { return }
-                message = error.localizedDescription
+                message = store == nil ? error.localizedDescription : "Opération non confirmée. Conserve tes originaux. Vérifie le dossier avant de réessayer. " + error.localizedDescription
             }
         }
     }
@@ -197,55 +233,99 @@ struct Safety:View {
         }
         let new = create
         let path = home
+        let permission = grant
+        let name = child
+        let own = localMode
         pass = ""; confirm = ""
         work({
             try access(dir) {
-                let v = try new ? Vault.create(at:dir,home:path,code:code) : Vault.restore(at:dir,home:path,code:code)
-                if let data = try? dir.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil) {
-                    UserDefaults.standard.set(data,forKey:"folder")
+                if new && isInDocuments(dir) { throw VaultFault.folder }
+                let bookmark:Data?
+                if own { bookmark = nil }
+                else { bookmark = try dir.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil) }
+                let target = try Vault.destination(in:dir, child:name, creating:new)
+                var v = try new ? Vault.create(at:target,home:path,code:code) : Vault.restore(at:target,home:path,code:code)
+                v.grant = permission
+                let defaults = UserDefaults.standard
+                defaults.removeObject(forKey:"folder")
+                if own {
+                    if target.deletingLastPathComponent().standardizedFileURL.path == URL.documentsDirectory.standardizedFileURL.path {
+                        defaults.set(["local":true,"name":target.lastPathComponent] as [String:Any],forKey:"savedFolder12")
+                    }
+                } else if let data = bookmark {
+                    defaults.set(["bookmark":data,"name":name] as [String:Any],forKey:"savedFolder12")
                 }
                 return v
             }
         },new ? "Coffre créé · deux copies" : "Index authentifié · dossier ouvert")
     }
     private func resetEntry(_ mode:Step) {
-        pass = ""
-        confirm = ""
-        dir = nil
+        pass = ""; confirm = ""; dir = nil; grant = nil
+        folderNotice = ""; child = ""; localMode = false
+        localFolders = []
+        if mode == .opening {
+            let docs = URL.documentsDirectory
+            let children = (try? fs.contentsOfDirectory(atPath:docs.path)) ?? []
+            localFolders = children.filter { name in
+                name.hasPrefix("Bloc-") && (try? Vault.destination(in:docs,child:name,creating:false)) != nil
+            }.sorted()
+        }
         step = mode
     }
-    private func selectFolder(_ url:URL, remembered:Bool = false) {
+    private func selectFolder(_ url:URL, remembered:Bool = false, subdir:String = "") {
+        let creating = !remembered && create
+        let lease = FolderGrant(url)
         do {
-            let mode = try access(url) { () throws -> Step in
-                let names = try fs.contentsOfDirectory(atPath:url.path)
-                if names.contains("vault.ghst") && names.contains("index.ghst") {
-                    return .opening
+            let name = try access(url) { () throws -> String in
+                if creating {
+                    try checked(!isInDocuments(url),.folder)
+                    let existing = try fs.contentsOfDirectory(atPath:url.path)
+                    if existing.contains("vault.ghst") || existing.contains("index.ghst") { throw VaultFault.collision }
+                    return "Bloc-" + String(UUID().uuidString.prefix(8))
                 }
-                if names.allSatisfy({ $0 == ".DS_Store" }) { return .creation }
-                throw VaultFault.missing
-            }
-            if remembered && mode != .opening { return }
-            if !remembered && mode != step {
-                if mode == .opening {
-                    message = "Ce dossier contient déjà un coffre. Utilise Ouvrir ou restaurer pour le retrouver, ou choisis un dossier vide."
-                } else {
-                    message = "Ce dossier est vide. Pour utiliser ta clé pour la première fois, choisis Créer mon coffre."
-                }
-                return
+                _ = try Vault.destination(in:url,child:subdir,creating:false)
+                return subdir
             }
             pass = ""; confirm = ""
-            step = mode
+            grant = lease
+            child = name
+            localMode = isInDocuments(url)
+            step = creating ? .creation : .opening
             dir = url
+            folderNotice = creating ? "Dossier choisi. Bloc créera « " + name + " » à cet emplacement." : "Dossier du coffre reconnu."
         } catch {
-            if !remembered {
-                message = create ? "Choisis un dossier vide dans Sur mon iPhone, hors des dossiers d’apps. Aucun fichier n’a été remplacé." : "Sélectionne le dossier de sauvegarde complet dans Sur mon iPhone."
+            resetEntry(remembered ? .welcome : step)
+            if creating && isInDocuments(url) {
+                folderNotice = "Sélectionne un dossier hors de Bloc dans Sur mon iPhone. Une copie dans Bloc disparaîtrait avec l’app."
+            } else if let fault = error as? VaultFault, fault == .collision {
+                folderNotice = "Un coffre existe déjà ici. Choisis Ouvrir ou restaurer, ou sélectionne un autre emplacement."
+            } else {
+                let ns = error as NSError
+                folderNotice = "Dossier inaccessible ou incomplet. " + error.localizedDescription + " (" + ns.domain + " " + String(ns.code) + ")"
             }
         }
+    }
+    private func resumeFolder() {
+        let defaults = UserDefaults.standard
+        let info = defaults.dictionary(forKey:"savedFolder12")
+        let name = info?["name"] as? String ?? ""
+        if info?["local"] as? Bool == true {
+            selectFolder(URL.documentsDirectory,remembered:true,subdir:name)
+            return
+        }
+        guard let data = (info?["bookmark"] as? Data) ?? defaults.data(forKey:"folder") else { return }
+        var stale = false
+        if let u = try? URL(resolvingBookmarkData:data,options:[],relativeTo:nil,bookmarkDataIsStale:&stale), !stale {
+            selectFolder(u,remembered:true,subdir:name)
+        } else { folderNotice = "Sélectionne à nouveau le dossier de sauvegarde." }
     }
     private var entry:some View {
         VStack(alignment:.leading,spacing:20) {
             Label("Face ID validé",systemImage:"checkmark.shield.fill")
                 .font(.subheadline.bold()).foregroundStyle(accent)
+            if !folderNotice.isEmpty {
+                Text(folderNotice).font(.subheadline).foregroundStyle(dir == nil ? Color.orange : accent).fixedSize(horizontal:false,vertical:true)
+            }
             if step == .welcome {
                 Text("Ton coffre privé").font(.largeTitle.bold())
                 Text("Tu as généré ta clé sur ton ordinateur et tu n’as encore rien enregistré ? Crée ton coffre avec cette clé.")
@@ -262,16 +342,31 @@ struct Safety:View {
             } else {
                 Button { resetEntry(.welcome) } label:{ Label("Retour",systemImage:"chevron.left") }
                 Text(create ? "Créer mon coffre" : "Ouvrir mon coffre").font(.largeTitle.bold())
-                Text(create ? "1. Choisis un dossier vide" : "Dossier de sauvegarde").font(.headline)
-                Text(create ? "Dans Fichiers, ouvre Sur mon iPhone puis crée un nouveau dossier avec le menu •••. Sélectionne ce dossier vide." : "Choisis le dossier contenant vault.ghst et index.ghst.")
+                Text(create ? "1. Choisis un emplacement" : "Dossier de sauvegarde").font(.headline)
+                Text(create ? "Une seule fois, ouvre un dossier de Sur mon iPhone hors de Bloc puis touche Ouvrir. Chaque ajout y sera sauvegardé automatiquement." : "Choisis le dossier contenant vault.ghst et index.ghst.")
                     .font(.subheadline).foregroundStyle(.secondary)
-                Button { choose = true } label:{
+                Button {
+                    receivedFolder = false
+                    folderNotice = ""
+                    choose = true
+                } label:{
                     HStack {
-                        Label(dir?.lastPathComponent ?? "Choisir dans Fichiers",systemImage:dir == nil ? "folder.badge.plus" : "folder.fill")
+                        Label(localMode ? "Sur mon iPhone / Bloc" : (dir?.lastPathComponent ?? "Choisir dans Fichiers"),systemImage:dir == nil ? "folder.badge.plus" : "folder.fill")
                         Spacer()
                         Image(systemName:dir == nil ? "chevron.right" : "checkmark.circle.fill")
                     }.padding()
                 }.background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
+                if !create && !localFolders.isEmpty {
+                    Text("Coffres dans Bloc").font(.subheadline.bold())
+                    ForEach(localFolders,id: \.self) { name in
+                        Button { selectFolder(URL.documentsDirectory,subdir:name) } label: {
+                            Label(name,systemImage:"lock.fill")
+                        }.buttonStyle(.bordered)
+                    }
+                }
+                if localMode {
+                    Text("Ancien coffre local. Déverrouille-le pour activer la sauvegarde automatique sans recopier toi-même les fichiers.").foregroundStyle(.orange).font(.footnote)
+                }
                 if dir != nil {
                     Text(create ? "2. Entre ta clé générée hors ligne" : "Entre ta clé de récupération").font(.headline)
                     SecureField("Clé de 64 caractères",text:$pass).keyboardType(.asciiCapable)
@@ -298,6 +393,21 @@ struct Safety:View {
             Text("ML-KEM-768   /   AES-256-GCM").font(.caption.monospaced()).foregroundStyle(.secondary)
         }.textInputAutocapitalization(.never).autocorrectionDisabled().padding(22)
     }
+    private func migrate(_ original:Vault, to parent:URL) {
+        let permission = FolderGrant(parent)
+        let name = "Bloc-" + String(UUID().uuidString.prefix(8))
+        work({
+            try access(parent) {
+                try checked(!isInDocuments(parent),.folder)
+                let names = try fs.contentsOfDirectory(atPath:parent.path)
+                try checked(!names.contains("vault.ghst") && !names.contains("index.ghst"),.collision)
+                let data = try parent.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil)
+                let updated = try original.attachBackup(in:parent,child:name,permission:permission)
+                UserDefaults.standard.set(["bookmark":data,"name":name] as [String:Any],forKey:"savedFolder12")
+                return updated
+            }
+        },"Sauvegarde activée · contenu vérifié")
+    }
     private func library(_ v:Vault) -> some View {
         let items = v.catalog.items.filter { item in
             (search.isEmpty || item.title.localizedCaseInsensitiveContains(search)) &&
@@ -305,6 +415,16 @@ struct Safety:View {
         }
         return VStack(alignment:.leading,spacing:18) {
             Text("Coffre").font(.largeTitle.bold())
+            if localMode {
+                VStack(alignment:.leading,spacing:12) {
+                    Label("Active la sauvegarde automatique",systemImage:"externaldrive.badge.plus").font(.headline)
+                    Text("Choisis une seule fois un dossier indépendant dans Sur mon iPhone, hors de Bloc. Le contenu actuel y sera copié et vérifié, puis chaque nouvel ajout sera sauvegardé.").font(.subheadline)
+                    Button("Choisir le dossier de sauvegarde") { receivedFolder = false; choose = true }
+                        .buttonStyle(.borderedProminent).foregroundStyle(.black)
+                }.padding().background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:20))
+            } else {
+                Label("Sauvegarde automatique",systemImage:"checkmark.shield.fill").foregroundStyle(accent)
+            }
             VStack(alignment:.leading,spacing:10) {
                 HStack { Image(systemName:"externaldrive.badge.checkmark");Text(v.external.lastPathComponent).lineLimit(1);Spacer();Text("v\(v.catalog.generation)").monospacedDigit() }
                 Text("\(v.catalog.items.count) éléments").font(.title.bold())
@@ -315,7 +435,7 @@ struct Safety:View {
                 Button { selecting = true } label:{ tile("photo.stack","Photos") }
                 Button{ importing = true } label:{ tile("folder","Fichiers") }
                 Button{ editing = true } label:{ tile("square.and.pencil","Texte") }
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).disabled(localMode)
             Text("Les originaux restent dans Photos ou Fichiers.").foregroundStyle(.secondary).font(.caption)
             TextField("Rechercher",text:$search).padding(12).background(.white.opacity(0.07),in:Capsule())
             Picker("",selection:$filter) {
@@ -334,7 +454,7 @@ struct Safety:View {
                             Spacer()
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                    Button { deletion = item } label:{ Image(systemName:"trash").foregroundStyle(.secondary).padding(8) }
+                    if !localMode { Button { deletion = item } label:{ Image(systemName:"trash").foregroundStyle(.secondary).padding(8) } }
                 }
                 Divider()
             }
@@ -358,14 +478,25 @@ struct Safety:View {
         .onAppear {
             guard !started else { return }
             started = true
-            if let d = UserDefaults.standard.data(forKey:"folder") {
-                var stale = false
-                if let u = try? URL(resolvingBookmarkData:d,options:[],relativeTo:nil,bookmarkDataIsStale:&stale), !stale { selectFolder(u,remembered:true) }
-            }
+            resumeFolder()
         }
-        .onDisappear { activity?.cancel(); pass = "";confirm = ""; store = nil; note = "" }
-        .fileImporter(isPresented:$choose,allowedContentTypes:[.folder]) { result in
-            if case .success(let u) = result { selectFolder(u) }
+        .onDisappear {
+            if !book.entered { activity?.cancel(); pass = "";confirm = ""; store = nil; note = ""; grant = nil }
+        }
+        .sheet(isPresented:$choose,onDismiss:{
+            if !receivedFolder {
+                if store == nil { folderNotice = "Aucun dossier reçu. Sélectionne un dossier indépendant de Bloc." }
+                else { status = "Dossier non choisi · ajout désactivé" }
+            }
+        }) {
+            FolderPicker { u in
+                if let u {
+                    receivedFolder = true
+                    if let v = store, localMode { migrate(v,to:u) }
+                    else { selectFolder(u) }
+                }
+                choose = false
+            }
         }
         .fileImporter(isPresented:$importing,allowedContentTypes:[.movie,.image,.plainText]) { result in
             guard case .success(let u) = result,let v = store else {return}
@@ -373,14 +504,14 @@ struct Safety:View {
                 let ok = u.startAccessingSecurityScopedResource()
                 defer { if ok { u.stopAccessingSecurityScopedResource() } }
                 return try imported(u,into:v)
-            },"Ajout vérifié · deux copies")
+            },"Ajout sauvegardé et vérifié")
         }
         .sheet(isPresented:$selecting) {
             PickMedia { provider in
                 selecting = false
                 guard let provider,let v = store else { return }
                 let job = PhotoImport(provider)
-                work({try await job.load(v)},"Ajout vérifié · deux copies")
+                work({try await job.load(v)},"Ajout sauvegardé et vérifié")
             }
         }
         .sheet(item:$preview){ item in if let v = store { MediaView(store:v,item:item) } }
@@ -397,7 +528,7 @@ struct Safety:View {
                                 var v = old
                                 try access(v.external){ try v.add(v.local,title:String(text.prefix(42)),kind:"note",ext:"txt",inline:bytes(text)) }
                                 return v
-                            },"Note vérifiée · deux copies")
+                            },"Note sauvegardée et vérifiée")
                         }.disabled(note.isEmpty) }
                     }
             }.interactiveDismissDisabled().preferredColorScheme(.dark)
