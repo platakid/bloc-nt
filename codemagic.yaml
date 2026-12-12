@@ -1,0 +1,36 @@
+workflows:
+  pages-ios:
+    name: Bloc 1.0 - iPhone
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Check metadata and compile for iPhone
+        script: |
+          set -euo pipefail
+          plutil -lint Info.plist
+          APP=Payload/Bloc.app
+          mkdir -p "$APP"
+          cp Info.plist "$APP/"
+          xcrun --sdk macosx swift Icon.swift "$APP"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -module-name Bloc -O -framework SwiftUI -framework UIKit -framework CryptoKit -framework Security -framework LocalAuthentication -framework AVKit -framework AVFoundation -framework PhotosUI -framework UniformTypeIdentifiers Store.swift Pages.swift Safety.swift -o "$APP/Bloc"
+      - name: Require a clean restore and reject tampering
+        script: |
+          set -euo pipefail
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx26.0 -sdk "$(xcrun --sdk macosx --show-sdk-path)" -framework CryptoKit Store.swift Verification.swift -o Verify
+          ./Verify | tee verification.txt
+          grep -q 'PASS ML-KEM' verification.txt
+      - name: Include reproducible source files and package unsigned IPA
+        script: |
+          set -euo pipefail
+          zip -q GHST-Source-1.zip Store.swift Pages.swift Safety.swift Verification.swift Icon.swift Info.plist codemagic.yaml GUIDE.md
+          cp GHST-Source-1.zip Payload/Bloc.app/
+          xcrun lipo -verify_arch arm64 Payload/Bloc.app/Bloc
+          zip -qr Bloc-1.0-unsigned.ipa Payload
+          unzip -t Bloc-1.0-unsigned.ipa
+          shasum -a 256 Bloc-1.0-unsigned.ipa > SHA256.txt
+    artifacts:
+      - Bloc-1.0-unsigned.ipa
+      - verification.txt
+      - SHA256.txt
